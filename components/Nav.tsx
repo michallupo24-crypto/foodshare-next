@@ -1,23 +1,61 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useAuth } from "@/lib/AuthContext";
 import { supabase } from "@/lib/supabase";
 import { usePathname, useRouter } from "next/navigation";
+import { MESSAGES_READ_EVENT } from "@/components/chat/messages";
+import { useDebounced, useMessageEvents } from "@/components/chat/useMessageEvents";
 
 export default function Nav() {
   const { userId, profile } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [unread, setUnread] = useState(0);
+  const [unreadOf, setUnreadOf] = useState<{ userId: string; count: number } | null>(null);
+  const lastRequest = useRef(0);
+  const headerRef = useRef<HTMLElement>(null);
 
-  // refreshed on every navigation so the badge clears after reading a chat
-  useEffect(() => {
+  // tied to the user, so nothing is left over after logging out
+  const unread = userId !== null && unreadOf?.userId === userId ? unreadOf.count : 0;
+  const unreadLabel = unread > 99 ? "99+" : String(unread);
+
+  async function loadUnread() {
     if (!userId) return;
-    supabase.rpc("unread_message_count").then(({ data }) => setUnread(Number(data ?? 0)));
-  }, [userId, pathname]);
+    const request = ++lastRequest.current;
+    const { data, error } = await supabase.rpc("unread_message_count");
+    if (!error && request === lastRequest.current) setUnreadOf({ userId, count: Number(data ?? 0) });
+  }
+
+  // the delay lets an open chat mark a new message as read before it's counted
+  const loadUnreadSoon = useDebounced(loadUnread, 500);
+  useMessageEvents(userId, "received", loadUnreadSoon, loadUnreadSoon);
+
+  useEffect(() => {
+    loadUnreadSoon();
+    window.addEventListener(MESSAGES_READ_EVENT, loadUnreadSoon);
+    return () => window.removeEventListener(MESSAGES_READ_EVENT, loadUnreadSoon);
+  }, [pathname, loadUnreadSoon]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
+
+  // the chat fills the screen below the header, whose height changes when links wrap
+  useEffect(() => {
+    const header = headerRef.current!;
+    const observer = new ResizeObserver(() => {
+      document.documentElement.style.setProperty("--nav-h", `${header.offsetHeight}px`);
+    });
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
 
   async function handleLogout() {
     setMenuOpen(false);
@@ -45,8 +83,10 @@ export default function Nav() {
           className={`flex items-center gap-1.5 ${linkClass(isActive("/messages", "/chat"))}`}
         >
           הודעות
-          {unread > 0 && !isActive("/chat") && (
-            <span className="bg-rust text-paper text-[11px] font-bold rounded px-1.5 py-px">{unread}</span>
+          {unread > 0 && (
+            <span aria-label={`${unreadLabel} שלא נקראו`} className="bg-rust text-paper text-[11px] font-bold rounded px-1.5 py-px">
+              {unreadLabel}
+            </span>
           )}
         </Link>
       )}
@@ -56,7 +96,7 @@ export default function Nav() {
       {userId ? (
         <>
           <Link href="/account" className="text-green" onClick={close}>
-            שלום, {profile?.username ?? "..."}
+            {profile ? `שלום, ${profile.username}` : "החשבון שלי"}
           </Link>
           <button onClick={handleLogout} className="text-rust font-bold text-right cursor-pointer">
             יציאה
@@ -73,6 +113,7 @@ export default function Nav() {
 
   return (
     <header
+      ref={headerRef}
       className="sticky top-0 z-[1000] border-b-[1.6px] border-ink"
       style={{ background: "var(--header) var(--paper-noise)" }}
     >
@@ -87,18 +128,26 @@ export default function Nav() {
 
         <button
           onClick={() => setMenuOpen((v) => !v)}
-          aria-label="תפריט"
+          aria-label={unread > 0 ? `תפריט, ${unreadLabel} הודעות שלא נקראו` : "תפריט"}
           aria-expanded={menuOpen}
-          className="sm:hidden w-10 h-10 flex flex-col items-center justify-center gap-1.5 border-[1.3px] border-ink rounded bg-paper"
+          className="relative sm:hidden w-10 h-10 flex flex-col items-center justify-center gap-1.5 border-[1.3px] border-ink rounded bg-paper"
         >
           <span className="block w-5 h-0.5 bg-ink" />
           <span className="block w-5 h-0.5 bg-ink" />
           <span className="block w-5 h-0.5 bg-ink" />
+          {unread > 0 && (
+            <span aria-hidden="true" className="absolute -top-2 -left-2 bg-rust text-paper text-[11px] leading-none font-bold rounded px-1.5 py-1">
+              {unreadLabel}
+            </span>
+          )}
         </button>
       </div>
 
       {menuOpen && (
-        <nav className="sm:hidden flex flex-col items-start gap-3 px-4 pb-4 text-[15px] font-bold [&_a]:no-underline">
+        <nav
+          className="sm:hidden absolute top-full inset-x-0 max-h-[calc(100dvh-var(--nav-h,66px))] overflow-y-auto border-b-[1.6px] border-ink flex flex-col items-start px-4 pb-3 text-[15px] font-bold [&_a]:no-underline [&>*]:min-h-11 [&>*]:flex [&>*]:items-center"
+          style={{ background: "var(--header) var(--paper-noise)" }}
+        >
           {links}
         </nav>
       )}
