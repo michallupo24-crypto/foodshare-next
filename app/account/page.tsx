@@ -5,25 +5,26 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/AuthContext";
+import LocationPicker from "@/components/LocationPicker";
 import { CITIES, CITY_LABELS } from "@/lib/constants";
 
 type MyProfile = {
   username: string;
   first_name: string;
   last_name: string;
-  phone_prefix: string | null;
-  phone_number: string | null;
   birth_year: number | null;
-  gender: string | null;
   city: string | null;
   address: string | null;
   trust_points: number;
+  lat: number | null;
+  lon: number | null;
 };
 
 export default function AccountPage() {
-  const { userId, loading } = useAuth();
+  const { userId, loading, refreshProfile } = useAuth();
   const router = useRouter();
   const [profile, setProfile] = useState<MyProfile | null>(null);
+  const [loadProblem, setLoadProblem] = useState<"failed" | "missing" | null>(null);
   const [message, setMessage] = useState("");
   const [isError, setIsError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -34,40 +35,86 @@ export default function AccountPage() {
 
   useEffect(() => {
     if (!userId) return;
-    supabase.rpc("my_profile").single().then(({ data }) => {
-      if (data) setProfile(data as MyProfile);
-    });
+    let cancelled = false;
+    supabase
+      .rpc("my_profile")
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (data) setProfile(data as MyProfile);
+        else setLoadProblem(error ? "failed" : "missing");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [userId]);
+
+  function showError(text: string) {
+    setIsError(true);
+    setMessage(text);
+  }
+
+  // returns an error message, or null when saved
+  async function save(p: MyProfile): Promise<string | null> {
+    const { data, error } = await supabase
+      .from("profiles")
+      .update({
+        username: p.username.trim(),
+        first_name: p.first_name.trim(),
+        last_name: p.last_name.trim(),
+        birth_year: p.birth_year,
+        city: p.city,
+        address: p.address?.trim() || null,
+        lat: p.lat,
+        lon: p.lon,
+      })
+      .eq("id", userId)
+      .select("id");
+    if (error?.code === "23505") return "שם המשתמש הזה כבר תפוס. בחרו שם אחר.";
+    if (error || !data.length) return "השמירה נכשלה. בדקו את החיבור לאינטרנט ונסו שוב.";
+    await refreshProfile();
+    return null;
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!profile) return;
-    setBusy(true);
-    const { error } = await supabase
-      .from("profiles")
-      .update({
-        username: profile.username,
-        first_name: profile.first_name,
-        last_name: profile.last_name,
-        phone_prefix: profile.phone_prefix,
-        phone_number: profile.phone_number,
-        birth_year: profile.birth_year,
-        gender: profile.gender,
-        city: profile.city,
-        address: profile.address,
-      })
-      .eq("id", userId);
-    setBusy(false);
-    if (error) {
-      setIsError(true);
-      setMessage("שמירה נכשלה: " + error.message);
-      return;
+    if (!profile || busy) return;
+    if (!profile.username.trim() || !profile.first_name.trim() || !profile.last_name.trim()) {
+      return showError("יש למלא שם משתמש, שם פרטי ושם משפחה.");
     }
+    const year = profile.birth_year;
+    if (year !== null && (!Number.isInteger(year) || year < 1900 || year > new Date().getFullYear() - 13)) {
+      return showError("שנת הלידה לא תקינה (השימוש באתר הוא מגיל 13).");
+    }
+
+    setMessage("");
+    setBusy(true);
+    const problem = await save(profile).catch(() => "השמירה נכשלה. בדקו את החיבור לאינטרנט ונסו שוב.");
+    setBusy(false);
+    if (problem) return showError(problem);
     setIsError(false);
     setMessage("הפרטים נשמרו בהצלחה!");
   }
 
-  if (!profile) return <p className="page">טוען...</p>;
+  if (!profile) {
+    if (!loadProblem) return <p className="page">טוען...</p>;
+    return (
+      <div className="page page-narrow flex flex-col items-start gap-4">
+        <h1 className="display">הפרופיל שלי</h1>
+        {loadProblem === "missing" ? (
+          <>
+            <p className="font-bold m-0">ההרשמה לא הושלמה. נשאר רק למלא את הפרטים.</p>
+            <Link href="/register" className="btn-outline no-underline">להשלמת ההרשמה</Link>
+          </>
+        ) : (
+          <>
+            <p role="alert" className="font-bold m-0 text-rust">טעינת הפרופיל נכשלה. בדקו את החיבור לאינטרנט.</p>
+            <button type="button" onClick={() => window.location.reload()} className="btn-outline">ניסיון נוסף</button>
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="page split">
@@ -83,13 +130,14 @@ export default function AccountPage() {
         </Link>
       </div>
 
-      <form onSubmit={handleSubmit} className="card form-card">
+      <form onSubmit={handleSubmit} className="card form-card min-w-0">
         <i className="pin" />
-        {message && <p className={`font-bold m-0 ${isError ? "text-rust" : "text-green"}`}>{message}</p>}
         <label className="field">
           שם משתמש
           <input
             required
+            maxLength={40}
+            autoComplete="username"
             value={profile.username}
             onChange={(e) => setProfile({ ...profile, username: e.target.value })}
             className="input"
@@ -100,6 +148,7 @@ export default function AccountPage() {
             שם פרטי
             <input
               required
+              autoComplete="given-name"
               value={profile.first_name}
               onChange={(e) => setProfile({ ...profile, first_name: e.target.value })}
               className="input"
@@ -109,6 +158,7 @@ export default function AccountPage() {
             שם משפחה
             <input
               required
+              autoComplete="family-name"
               value={profile.last_name}
               onChange={(e) => setProfile({ ...profile, last_name: e.target.value })}
               className="input"
@@ -120,6 +170,8 @@ export default function AccountPage() {
             שנת לידה
             <input
               type="number"
+              inputMode="numeric"
+              autoComplete="bday-year"
               value={profile.birth_year ?? ""}
               onChange={(e) => setProfile({ ...profile, birth_year: e.target.value ? Number(e.target.value) : null })}
               className="input"
@@ -128,10 +180,12 @@ export default function AccountPage() {
           <label className="field">
             עיר
             <select
-              value={profile.city ?? "Tel Aviv"}
+              required
+              value={profile.city ?? ""}
               onChange={(e) => setProfile({ ...profile, city: e.target.value })}
               className="input"
             >
+              {!profile.city && <option value="">בחרו עיר</option>}
               {CITIES.map((c) => (
                 <option key={c} value={c}>{CITY_LABELS[c]}</option>
               ))}
@@ -139,14 +193,29 @@ export default function AccountPage() {
           </label>
         </div>
         <label className="field">
-          כתובת
+          כתובת (לא חובה)
           <input
-            placeholder="כתובת (רחוב, שכונה...) - לא חובה"
+            maxLength={200}
+            autoComplete="street-address"
+            placeholder="רחוב, מספר, שכונה"
             value={profile.address ?? ""}
             onChange={(e) => setProfile({ ...profile, address: e.target.value })}
             className="input"
           />
         </label>
+        <LocationPicker
+          value={profile.lat !== null && profile.lon !== null ? { lat: profile.lat, lon: profile.lon } : null}
+          onChange={(p) => setProfile((old) => old && { ...old, lat: p?.lat ?? null, lon: p?.lon ?? null })}
+          city={profile.city}
+          onCityChange={(city) => setProfile((old) => old && { ...old, city })}
+          purpose="משמש לחישוב המרחק שלכם ממוצרים. השינוי נשמר בלחיצה על שמירה."
+          privacy="המיקום השמור בפרופיל לא מוצג למשתמשים אחרים."
+        />
+        {message && (
+          <p role={isError ? "alert" : "status"} className={`font-bold m-0 ${isError ? "text-rust" : "text-green"}`}>
+            {message}
+          </p>
+        )}
         <button disabled={busy} type="submit" className="btn-primary mt-2">
           <span>{busy ? "שומר..." : "שמירה"}</span>
           <span>←</span>

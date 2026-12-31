@@ -1,162 +1,269 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
-import { useAuth } from "@/lib/AuthContext";
+import { daysUntil, isoDate } from "@/lib/dates";
 
 type Slot = { id: number; slot_date: string; start_time: string; end_time: string };
+type Range = { date: string; start: string; end: string }; // times as "HH:MM"
+type MySlot = Range & { id: number };
 
-function buildDayList(expiryDate: string) {
-  const days: { iso: string; label: string }[] = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const expiry = new Date(expiryDate + "T00:00:00");
-  for (let i = 0; i < 14; i++) {
-    const d = new Date(today);
+const MAX_DAYS = 14;
+// "06:00" ... "23:30"
+const TIMES = Array.from({ length: 36 }, (_, i) => `${String(6 + Math.floor(i / 2)).padStart(2, "0")}:${i % 2 ? "30" : "00"}`);
+
+function currentTime() {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+}
+
+function dayLabel(iso: string) {
+  return new Date(iso + "T00:00:00")
+    .toLocaleDateString("he-IL", { weekday: "short", day: "numeric", month: "numeric" })
+    .replace(",", "");
+}
+
+function startTimes(date: string) {
+  const all = TIMES.slice(0, -1);
+  return daysUntil(date) === 0 ? all.filter((t) => t > currentTime()) : all;
+}
+
+// today up to the expiry date, without today when it's already too late
+function availableDays(expiryDate: string) {
+  return Array.from({ length: Math.min(MAX_DAYS, daysUntil(expiryDate) + 1) }, (_, i) => {
+    const d = new Date();
     d.setDate(d.getDate() + i);
-    if (d > expiry) break;
-    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    const label = d.toLocaleDateString("he-IL", { weekday: "short", day: "numeric", month: "numeric" });
-    days.push({ iso, label });
-  }
-  return days;
+    return isoDate(d);
+  }).filter((date) => startTimes(date).length > 0);
 }
 
-function toMinutes(t: string) {
-  const [h, m] = t.split(":").map(Number);
-  return h * 60 + m;
+// drops what's already over, and the part of a running slot that has passed
+function upcoming(slots: Slot[]): MySlot[] {
+  const now = currentTime();
+  return slots.flatMap((s) => {
+    const days = daysUntil(s.slot_date);
+    const start = s.start_time.slice(0, 5);
+    const end = s.end_time.slice(0, 5);
+    if (days < 0 || (days === 0 && end <= now)) return [];
+    return [{ id: s.id, date: s.slot_date, start: days === 0 && start < now ? now : start, end }];
+  });
 }
 
-function overlapRange(a: Slot, b: Slot): string | null {
-  const start = Math.max(toMinutes(a.start_time), toMinutes(b.start_time));
-  const end = Math.min(toMinutes(a.end_time), toMinutes(b.end_time));
-  if (start >= end) return null;
-  const pad = (n: number) => `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
-  return `${pad(start)}–${pad(end)}`;
+function overlapsOf(mine: Range[], theirs: Range[]): Range[] {
+  return mine.flatMap((a) =>
+    theirs.flatMap((b) => {
+      const start = a.start > b.start ? a.start : b.start;
+      const end = a.end < b.end ? a.end : b.end;
+      return a.date === b.date && start < end ? [{ date: a.date, start, end }] : [];
+    })
+  );
 }
 
-export default function PickupCoordination({ itemId, expiryDate, otherId }: { itemId: string; expiryDate: string; otherId: string }) {
-  const { userId } = useAuth();
-  const [mySlots, setMySlots] = useState<Slot[]>([]);
-  const [theirSlots, setTheirSlots] = useState<Slot[]>([]);
+const proposal = (r: Range) => `קבענו? ${dayLabel(r.date)} בין ${r.start} ל-${r.end}`;
+
+type Props = {
+  itemId: number;
+  expiryDate: string;
+  me: string;
+  otherId: string;
+  refreshKey: string; // a change means the other side's times may have changed
+  onPropose: (message: string) => void;
+};
+
+/** Mount with key={itemId}. */
+export default function PickupCoordination({ itemId, expiryDate, me, otherId, refreshKey, onPropose }: Props) {
+  const [slots, setSlots] = useState<{ mine: Slot[]; theirs: Slot[] } | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [drafts, setDrafts] = useState<Record<string, { start: string; end: string }>>({});
+  const [proposed, setProposed] = useState<string[]>([]);
+  const [day, setDay] = useState("");
+  const [from, setFrom] = useState("17:00");
+  const [to, setTo] = useState("19:00");
 
   const fetchSlots = useCallback(async () => {
-    if (!userId) return;
     const [mine, theirs] = await Promise.all([
-      supabase.rpc("get_pickup_slots", { target_item: Number(itemId), target_user: userId }),
-      supabase.rpc("get_pickup_slots", { target_item: Number(itemId), target_user: otherId }),
+      supabase.rpc("get_pickup_slots", { target_item: itemId, target_user: me }),
+      supabase.rpc("get_pickup_slots", { target_item: itemId, target_user: otherId }),
     ]);
-    setMySlots((mine.data ?? []) as Slot[]);
-    setTheirSlots((theirs.data ?? []) as Slot[]);
-  }, [itemId, otherId, userId]);
+    if (mine.error || theirs.error) return null;
+    return { mine: mine.data as Slot[], theirs: theirs.data as Slot[] };
+  }, [itemId, me, otherId]);
 
   useEffect(() => {
-    fetchSlots();
-  }, [fetchSlots]);
+    let current = true;
+    fetchSlots().then((result) => {
+      if (!current) return;
+      if (result) setSlots(result);
+      setLoadFailed(!result);
+    });
+    return () => {
+      current = false;
+    };
+  }, [fetchSlots, refreshKey]);
 
-  async function addSlot(dateIso: string, start: string, end: string) {
-    if (!start || !end) return;
-    const { error: rpcError } = await supabase.rpc("add_pickup_slot", {
-      target_item: Number(itemId),
-      target_date: dateIso,
+  async function refresh() {
+    const result = await fetchSlots();
+    if (result) setSlots(result);
+    setLoadFailed(!result);
+  }
+
+  const days = availableDays(expiryDate);
+  const mine = upcoming(slots?.mine ?? []);
+  const theirs = upcoming(slots?.theirs ?? []);
+  const overlaps = overlapsOf(mine, theirs);
+
+  // the chosen values, corrected when they're no longer possible (e.g. the hour has passed)
+  const date = days.includes(day) ? day : (days[0] ?? "");
+  const starts = date ? startTimes(date) : [];
+  const start = starts.includes(from) ? from : (starts[0] ?? "");
+  const ends = TIMES.filter((t) => t > start);
+  const end = ends.includes(to) ? to : (ends[Math.min(3, ends.length - 1)] ?? "");
+
+  async function addSlot() {
+    if (mine.some((s) => s.date === date && s.start < end && start < s.end)) {
+      setError("הטווח חופף לטווח שכבר סימנתם ביום הזה.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { error: addError } = await supabase.rpc("add_pickup_slot", {
+      target_item: itemId,
+      target_date: date,
       start_t: start,
       end_t: end,
     });
-    if (rpcError) {
-      setError("הוספת הטווח נכשלה: " + rpcError.message);
-      return;
-    }
-    setError("");
-    fetchSlots();
+    // P0001 = a message written for the user in the database function
+    if (addError) setError(addError.code === "P0001" ? addError.message : "הוספת הטווח נכשלה. נסו שוב.");
+    else await refresh();
+    setBusy(false);
   }
 
   async function removeSlot(id: number) {
-    await supabase.rpc("remove_pickup_slot", { target_id: id });
-    fetchSlots();
+    setBusy(true);
+    setError("");
+    const { error: removeError } = await supabase.rpc("remove_pickup_slot", { target_id: id });
+    if (removeError) setError("הסרת הטווח נכשלה. נסו שוב.");
+    else await refresh();
+    setBusy(false);
   }
 
-  const days = buildDayList(expiryDate);
+  function proposeButton(range: Range, label: string, className: string) {
+    const text = proposal(range);
+    const sent = proposed.includes(text);
+    return (
+      <button
+        key={text}
+        type="button"
+        disabled={sent}
+        title="שליחת הצעה בצ'אט"
+        onClick={() => {
+          setProposed((prev) => [...prev, text]);
+          onPropose(text);
+        }}
+        className={`min-h-10 px-3 py-1.5 rounded flex flex-wrap items-center justify-between gap-x-3 text-sm font-bold text-right cursor-pointer disabled:cursor-default disabled:opacity-70 ${className}`}
+      >
+        <span>
+          {dayLabel(range.date)} <bdi dir="ltr">{range.start}–{range.end}</bdi>
+        </span>
+        <span>{sent ? "ההצעה נשלחה ✓" : label}</span>
+      </button>
+    );
+  }
 
   return (
-    <div className="card pt-[30px] px-5 pb-5 flex flex-col gap-2.5">
-      <i className="pin top-3 right-3.5" />
-      <h3 className="display-sm">תיאום שעת איסוף</h3>
-      <p className="text-sm text-ink/70 m-0 [text-wrap:pretty]">
-        סמנו טווחי שעות נוחים לכם בימים שנותרו עד שהמוצר פג תוקף (עד 14 יום קדימה). כשלשניכם יש טווח באותו יום, החפיפה ביניכם תסומן.
-      </p>
-      {error && <p className="text-rust font-bold text-sm m-0">{error}</p>}
+    <section aria-label="תיאום שעת איסוף" className="card p-4 flex flex-col gap-3">
+      <h2 className="display-sm text-[30px]">תיאום שעת איסוף</h2>
 
-      <div className="flex flex-col">
-        {days.map((day) => {
-          const mine = mySlots.filter((s) => s.slot_date === day.iso);
-          const theirs = theirSlots.filter((s) => s.slot_date === day.iso);
-          const draft = drafts[day.iso] ?? { start: "", end: "" };
+      {loadFailed && (
+        <p role="alert" className="m-0 text-sm font-bold text-rust">
+          לא הצלחנו לטעון את הזמנים.{" "}
+          <button type="button" onClick={refresh} className="min-h-10 underline cursor-pointer">נסו שוב</button>
+        </p>
+      )}
+      {!slots && !loadFailed && <p role="status" className="m-0 text-sm text-ink/60">טוען זמנים...</p>}
 
-          return (
-            <div key={day.iso} className="flex flex-wrap items-center gap-1.5 py-2.5 dashed-top">
-              <div className="min-w-[84px] font-bold text-[15px]">{day.label}</div>
+      {slots && (
+        <>
+          {overlaps.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <h3 className="m-0 text-sm font-bold text-green">מתאים לשניכם</h3>
+              {overlaps.map((r) => proposeButton(r, "לקבוע ←", "bg-green text-paper"))}
+            </div>
+          )}
 
-              {mine.map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => removeSlot(s.id)}
-                  title="לחצו להסרה"
-                  className="bg-[var(--green-chip)] text-green rounded px-2.5 py-1 text-xs font-bold cursor-pointer"
-                >
-                  {s.start_time.slice(0, 5)}–{s.end_time.slice(0, 5)} ✕
-                </button>
-              ))}
+          <div className="flex flex-col gap-1.5">
+            <h3 className="m-0 text-sm font-bold">הזמנים של הצד השני</h3>
+            {theirs.length === 0 ? (
+              <p className="m-0 text-sm text-ink/60">עוד לא סומנו זמנים.</p>
+            ) : (
+              theirs.map((r) => proposeButton(r, "מתאים לי ←", "border border-dashed border-rust text-rust bg-field"))
+            )}
+          </div>
 
-              {theirs.map((t) => {
-                const overlaps = mine.filter((s) => overlapRange(s, t) !== null);
-                if (overlaps.length > 0) {
-                  return overlaps.map((s) => (
-                    <span key={`${t.id}-${s.id}`} className="bg-green text-paper border border-green rounded px-2.5 py-1 text-xs font-bold">
-                      ✓ חפיפה {overlapRange(s, t)}
-                    </span>
-                  ));
-                }
-                return (
-                  <span key={t.id} className="border border-dashed border-rust text-rust rounded px-2.5 py-1 text-xs font-bold flex items-center gap-1.5">
-                    מוצע ע&quot;י הצד השני: {t.start_time.slice(0, 5)}–{t.end_time.slice(0, 5)}
+          <div className="flex flex-col gap-1.5">
+            <h3 className="m-0 text-sm font-bold">הזמנים שלי</h3>
+            {mine.length === 0 ? (
+              <p className="m-0 text-sm text-ink/60">סמנו מתי נוח לכם, והצד השני יראה.</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {mine.map((s) => (
+                  <span key={s.id} className="inline-flex items-center rounded bg-[var(--green-chip)] text-green text-sm font-bold ps-3">
+                    {dayLabel(s.date)}&nbsp;<bdi dir="ltr">{s.start}–{s.end}</bdi>
                     <button
-                      onClick={() => addSlot(day.iso, t.start_time.slice(0, 5), t.end_time.slice(0, 5))}
-                      className="bg-rust text-paper rounded px-2 py-px cursor-pointer"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => removeSlot(s.id)}
+                      aria-label={`הסרת ${dayLabel(s.date)} ${s.start}–${s.end}`}
+                      className="w-10 h-10 cursor-pointer disabled:opacity-50"
                     >
-                      גם אני פנוי/ה
+                      ✕
                     </button>
                   </span>
-                );
-              })}
-
-              <div className="flex items-center gap-1 text-xs">
-                <input
-                  type="time"
-                  aria-label="משעה"
-                  value={draft.start}
-                  onChange={(e) => setDrafts((d) => ({ ...d, [day.iso]: { ...draft, start: e.target.value } }))}
-                  className="border-[1.3px] border-[var(--ink-border)] rounded px-1 py-0.5 bg-white"
-                />
-                <input
-                  type="time"
-                  aria-label="עד שעה"
-                  value={draft.end}
-                  onChange={(e) => setDrafts((d) => ({ ...d, [day.iso]: { ...draft, end: e.target.value } }))}
-                  className="border-[1.3px] border-[var(--ink-border)] rounded px-1 py-0.5 bg-white"
-                />
-                <button
-                  onClick={() => addSlot(day.iso, draft.start, draft.end)}
-                  className="border-[1.3px] border-[var(--ink-border)] rounded px-2.5 py-0.5 bg-paper font-semibold cursor-pointer"
-                >
-                  הוסיפו טווח
-                </button>
+                ))}
               </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {slots && date && (
+        <div className="flex flex-col gap-2 pt-3 dashed-top">
+          <div role="group" aria-label="יום" className="flex gap-1.5 overflow-x-auto pb-1 [scrollbar-width:thin]">
+            {days.map((d) => (
+              <button key={d} type="button" className="chip min-h-10" aria-pressed={d === date} onClick={() => setDay(d)}>
+                {daysUntil(d) === 0 ? "היום" : daysUntil(d) === 1 ? "מחר" : dayLabel(d)}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <TimeSelect label="משעה" value={start} options={starts} onChange={setFrom} />
+            <span>עד</span>
+            <TimeSelect label="עד שעה" value={end} options={ends} onChange={setTo} />
+            <button type="button" disabled={busy} onClick={addSlot} className="btn-primary min-h-10 py-0 px-3.5">
+              הוספה
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p role="alert" className="m-0 text-sm font-bold text-rust">{error}</p>}
+    </section>
+  );
+}
+
+type TimeSelectProps = { label: string; value: string; options: string[]; onChange: (value: string) => void };
+
+function TimeSelect({ label, value, options, onChange }: TimeSelectProps) {
+  return (
+    <select
+      aria-label={label}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="input flex-1 min-w-0 min-h-10 px-2 py-0"
+    >
+      {options.map((t) => (
+        <option key={t}>{t}</option>
+      ))}
+    </select>
   );
 }

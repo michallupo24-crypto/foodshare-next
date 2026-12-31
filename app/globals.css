@@ -241,6 +241,38 @@
   transform-origin: 50% 100%;
   animation: map-pop-in 0.3s ease-out backwards;
 }
+.illustrated-map .mk:focus {
+  outline: none;
+}
+.illustrated-map .mk:focus-visible .body {
+  stroke: var(--green);
+  stroke-width: 3.5px;
+}
+/* OpenStreetMap streets, toned down to look printed on the same paper */
+.illustrated-map .map-tiles {
+  pointer-events: none;
+  filter: sepia(0.45) saturate(0.6) contrast(0.92);
+}
+.illustrated-map .near circle {
+  fill: rgba(201, 85, 43, 0.13);
+  stroke: var(--rust);
+  stroke-width: 1.4px;
+  stroke-dasharray: 5 5;
+  pointer-events: none;
+}
+.illustrated-map .me {
+  pointer-events: none;
+}
+.illustrated-map .me .ring {
+  fill: rgba(62, 107, 74, 0.22);
+  stroke: var(--green);
+  stroke-width: 1.4px;
+}
+.illustrated-map .me .core {
+  fill: var(--green);
+  stroke: var(--paper);
+  stroke-width: 2.5px;
+}
 .illustrated-map .mk:hover .body {
   fill-opacity: 0.9;
 }
@@ -251,6 +283,12 @@
 }
 .illustrated-map .bob {
   animation: map-bob 3s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .illustrated-map .mk .in,
+  .illustrated-map .bob {
+    animation: none;
+  }
 }
 @keyframes map-pop-in {
   0% {
@@ -282,22 +320,38 @@
 .map-pop {
   position: absolute;
   z-index: 6;
-  width: 230px;
+  width: 256px;
   background: var(--paper);
   border: 1.5px solid var(--ink);
   border-radius: 4px;
-  padding: 14px 16px;
-  transform: translate(-50%, calc(-100% - 18px));
   box-shadow: 0 8px 24px rgba(22, 21, 15, 0.18);
   display: none;
+}
+/* the body scrolls when the map is too short, so the arrow is never cut off */
+.map-pop-body {
+  display: flex;
   flex-direction: column;
   gap: 6px;
+  max-height: calc(var(--pop-max, 400px) - 3px);
+  overflow-y: auto;
+  padding: 14px 16px;
+}
+.map-pop-close {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 32px;
+  height: 32px;
+  font-size: 20px;
+  line-height: 1;
+  color: color-mix(in srgb, var(--ink) 60%, transparent);
+  cursor: pointer;
 }
 .map-pop::after {
   content: "";
   position: absolute;
   bottom: -8px;
-  left: 50%;
+  left: var(--arrow-x, 50%);
   width: 14px;
   height: 14px;
   background: var(--paper);
@@ -305,6 +359,54 @@
   border-top: 0;
   border-left: 0;
   transform: translateX(-50%) rotate(45deg);
+}
+.map-pop[data-side="below"]::after {
+  bottom: auto;
+  top: -8px;
+  transform: translateX(-50%) rotate(225deg);
+}
+.map-pop[data-side="over"]::after {
+  display: none;
+}
+
+.map-credit {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  z-index: 3;
+  padding: 2px 7px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
+}
+.map-locate {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 4;
+  max-width: 220px;
+}
+.map-locate button {
+  height: 40px;
+  padding: 0 14px;
+  font-size: 14px;
+  font-weight: 700;
+  border: 1.5px solid var(--ink);
+  border-radius: 4px;
+  background: var(--paper);
+  cursor: pointer;
+}
+.map-locate button:hover {
+  background: var(--bg);
+}
+.map-locate p:not(:empty) {
+  margin: 6px 0 0;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  background: var(--paper);
+  border: 1.3px solid var(--rust);
+  border-radius: 4px;
 }
 
 .map-zoom {
